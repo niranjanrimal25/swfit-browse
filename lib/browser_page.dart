@@ -23,6 +23,7 @@ class BrowserTab {
   final List<DetectedVideo> videos = [];
   double? duration; // length of the video the page is playing (seconds)
   bool blob = false; // page uses a blob/MSE player we cannot grab directly
+  bool notified = false; // snackbar already shown for this page load
   final String initialUrl;
   BrowserTab(this.initialUrl);
 }
@@ -84,7 +85,20 @@ class _BrowserPageState extends State<BrowserPage> {
     }
     if (kind == null) return;
     if (t.videos.any((v) => v.url == url)) return;
-    setState(() => t.videos.add(DetectedVideo(url, kind!)));
+    if (!mounted) return;
+    setState(() => t.videos.add(DetectedVideo(url, kind)));
+    // Tell the user immediately the first time a video shows up on this page.
+    if (!t.notified) {
+      t.notified = true;
+      if (t == tab && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('Video detected on this page'),
+            action: SnackBarAction(label: 'VIEW', onPressed: _showVideos),
+          ),
+        );
+      }
+    }
   }
 
   String _normalize(String s) {
@@ -195,6 +209,15 @@ class _BrowserPageState extends State<BrowserPage> {
     }
   }
 
+  Future<void> _rescan(BrowserTab t, StateSetter setS, BuildContext ctx) async {
+    try {
+      await t.controller
+          ?.evaluateJavascript(source: 'window.__sbScan && window.__sbScan();');
+    } catch (_) {}
+    await Future.delayed(const Duration(milliseconds: 400));
+    if (ctx.mounted) setS(() {});
+  }
+
   void _showVideos() {
     final t = tab;
     showModalBottomSheet(
@@ -245,6 +268,11 @@ class _BrowserPageState extends State<BrowserPage> {
                                     color: _accent,
                                     fontWeight: FontWeight.w600)),
                           ),
+                        IconButton(
+                          tooltip: 'Scan again',
+                          icon: const Icon(Icons.refresh, size: 20),
+                          onPressed: () => _rescan(t, setS, ctx),
+                        ),
                       ],
                     ),
                   ),
@@ -271,7 +299,7 @@ class _BrowserPageState extends State<BrowserPage> {
                           SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              'This page uses a protected/segmented player (blob), which cannot be saved directly.',
+                              'This page uses a protected/segmented player (blob), so its video cannot be saved directly. Try another source/quality on the player, or a different site.',
                               style: TextStyle(fontSize: 13),
                             ),
                           ),
@@ -288,6 +316,12 @@ class _BrowserPageState extends State<BrowserPage> {
                           const SizedBox(height: 12),
                           Text('Nothing detected yet. Press play on the video.',
                               style: Theme.of(ctx).textTheme.bodyMedium),
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            onPressed: () => _rescan(t, setS, ctx),
+                            icon: const Icon(Icons.refresh, size: 18),
+                            label: const Text('Scan again'),
+                          ),
                         ],
                       ),
                     ),
@@ -462,8 +496,8 @@ class _BrowserPageState extends State<BrowserPage> {
   // ---- video element scan + playing duration
   var blobSent = false;
   function scan(){
-    document.querySelectorAll('video, video source').forEach(function(v){
-      var s = v.currentSrc || v.src;
+    document.querySelectorAll('video, video source, embed[src], object[data]').forEach(function(v){
+      var s = v.currentSrc || v.src || v.data;
       if (!s) return;
       if (s.indexOf('blob:') === 0) {
         if (!blobSent) { blobSent = true; window.flutter_inappwebview.callHandler('blob'); }
@@ -479,6 +513,33 @@ class _BrowserPageState extends State<BrowserPage> {
     if (best > 0 && Math.abs(best - lastDur) > 1) { lastDur = best;
       window.flutter_inappwebview.callHandler('dur', best); }
   }
+  // ---- instant detection: react the moment a video is played or loaded
+  function report(v){
+    try {
+      if (!v || v.tagName !== 'VIDEO') return;
+      var s = v.currentSrc || v.src;
+      if (!s) return;
+      if (s.indexOf('blob:') === 0) {
+        if (!blobSent) { blobSent = true; window.flutter_inappwebview.callHandler('blob'); }
+      } else { send(s, 'video'); }
+      dur();
+    } catch(e){}
+  }
+  ['play','loadedmetadata','durationchange','emptied'].forEach(function(ev){
+    document.addEventListener(ev, function(e){ report(e.target); }, true);
+  });
+  // ---- early blob/MSE warning: flag protected players as soon as they attach
+  var ocu = URL.createObjectURL;
+  if (ocu) URL.createObjectURL = function(){
+    try {
+      var o = arguments[0];
+      if (o && ((window.MediaSource && o instanceof MediaSource) ||
+          (o.type && String(o.type).indexOf('video') === 0))) {
+        if (!blobSent) { blobSent = true; window.flutter_inappwebview.callHandler('blob'); }
+      }
+    } catch(e){}
+    return ocu.apply(this, arguments);
+  };
   // ---- deep scan: page metadata, JSON-LD, inline player scripts
   function deep(){
     document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"],meta[itemprop="contentUrl"]').forEach(function(m){
@@ -505,6 +566,9 @@ class _BrowserPageState extends State<BrowserPage> {
     });
   }
   deep();
+  // ---- manual rescan + state reset hooks used by the app
+  window.__sbScan = function(){ scan(); dur(); deep(); };
+  window.__sbReset = function(){ seen = {}; blobSent = false; };
   setInterval(function(){ scan(); dur(); }, 1000);
   setInterval(deep, 5000);
 })();
@@ -650,8 +714,8 @@ class _BrowserPageState extends State<BrowserPage> {
             IconButton(
               tooltip: 'Downloads',
               icon: Badge(
-                isLabelVisible: tab.videos.isNotEmpty,
-                label: Text('${tab.videos.length}'),
+                isLabelVisible: tab.videos.isNotEmpty || tab.blob,
+                label: Text(tab.videos.isNotEmpty ? '${tab.videos.length}' : '!'),
                 child: const Icon(Icons.download),
               ),
               onPressed: _openDownloads,
@@ -716,7 +780,12 @@ class _BrowserPageState extends State<BrowserPage> {
                 onLoadStart: (c, u) {
                   t.videos.clear();
                   t.blob = false;
+                  t.notified = false;
                   t.duration = null;
+                  try {
+                    c.evaluateJavascript(
+                        source: 'window.__sbReset && window.__sbReset();');
+                  } catch (_) {}
                   t.url = u?.toString() ?? '';
                   if (t == tab) setState(() => urlCtl.text = t.url);
                 },
@@ -746,15 +815,23 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
           ],
         ),
-        floatingActionButton: tab.videos.isEmpty
-            ? null
-            : FloatingActionButton.extended(
+        floatingActionButton: tab.videos.isNotEmpty
+            ? FloatingActionButton.extended(
                 onPressed: _showVideos,
                 backgroundColor: const Color(0xFF2A3444),
                 foregroundColor: _accent,
                 icon: const Icon(Icons.download),
                 label: Text('${tab.videos.length} video${tab.videos.length == 1 ? '' : 's'}'),
-              ),
+              )
+            : tab.blob
+                ? FloatingActionButton.extended(
+                    onPressed: _showVideos,
+                    backgroundColor: const Color(0xFF2A3444),
+                    foregroundColor: Colors.orange,
+                    icon: const Icon(Icons.info_outline),
+                    label: const Text('Protected stream'),
+                  )
+                : null,
         bottomNavigationBar: BottomAppBar(
           height: 56,
           color: const Color(0xFF14181F),
