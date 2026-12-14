@@ -86,7 +86,8 @@ class _BrowserPageState extends State<BrowserPage> {
     if (kind == null) return;
     if (t.videos.any((v) => v.url == url)) return;
     if (!mounted) return;
-    setState(() => t.videos.add(DetectedVideo(url, kind)));
+    final String videoKind = kind;
+    setState(() => t.videos.add(DetectedVideo(url, videoKind)));
     // Tell the user immediately the first time a video shows up on this page.
     if (!t.notified) {
       t.notified = true;
