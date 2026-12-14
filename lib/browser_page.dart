@@ -1,13 +1,16 @@
+import 'dart:collection';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'adblock.dart';
 import 'downloader.dart';
 import 'downloads_page.dart';
 
 class DetectedVideo {
   DetectedVideo(this.url, this.kind);
   final String url;
-  final String kind; // MP4, WEBM, HLS ...
+  final String kind; // MP4, WEBM, HLS, VIDEO ...
 }
 
 class BrowserTab {
@@ -16,6 +19,7 @@ class BrowserTab {
   String title = 'New tab';
   double progress = 0;
   final List<DetectedVideo> videos = [];
+  bool blob = false; // page uses a blob/MSE player we cannot grab directly
   final String initialUrl;
   BrowserTab(this.initialUrl);
 }
@@ -36,16 +40,29 @@ class _BrowserPageState extends State<BrowserPage> {
   BrowserTab get tab => tabs[cur];
 
   static final _videoRe =
-      RegExp(r'\.(mp4|webm|mkv|mov|m4v|m3u8)(\?|$)', caseSensitive: false);
+      RegExp(r'\.(mp4|webm|mkv|mov|m4v|m3u8)$', caseSensitive: false);
+  bool adBlock = true;
 
-  void _detect(BrowserTab t, String url) {
+  void _detect(BrowserTab t, String url, [String ct = '']) {
     if (!url.startsWith('http')) return;
-    final path = Uri.tryParse(url)?.path ?? '';
-    final m = _videoRe.firstMatch(path + (url.contains('?') ? '?' : ''));
-    if (m == null) return;
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    final m = _videoRe.firstMatch(uri.path);
+    final ctl = ct.toLowerCase();
+    String? kind;
+    if (m != null) {
+      kind = m.group(1)!.toUpperCase();
+      if (kind == 'M3U8') kind = 'HLS';
+    } else if (ctl.contains('mpegurl')) {
+      kind = 'HLS';
+    } else if (ctl.startsWith('video/')) {
+      kind = ctl.contains('webm') ? 'WEBM' : 'MP4';
+    } else if (ctl == 'video') {
+      kind = 'VIDEO'; // seen as a <video> source, type unknown
+    }
+    if (kind == null) return;
     if (t.videos.any((v) => v.url == url)) return;
-    final kind = m.group(1)!.toUpperCase() == 'M3U8' ? 'HLS' : m.group(1)!.toUpperCase();
-    setState(() => t.videos.add(DetectedVideo(url, kind)));
+    setState(() => t.videos.add(DetectedVideo(url, kind!)));
   }
 
   String _normalize(String s) {
@@ -77,7 +94,7 @@ class _BrowserPageState extends State<BrowserPage> {
   Future<void> _download(DetectedVideo v) async {
     final h = await _headers(tab, v.url);
     final title = tab.title.isEmpty ? 'video' : tab.title;
-    DownloadManager.instance.add(v.url, h, title);
+    DownloadManager.instance.add(v.url, h, title, hls: v.kind == 'HLS');
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -99,7 +116,10 @@ class _BrowserPageState extends State<BrowserPage> {
           children: [
             const ListTile(title: Text('Videos found on this page')),
             if (tab.videos.isEmpty)
-              const ListTile(title: Text('Nothing detected yet. Press play.')),
+              ListTile(
+                  title: Text(tab.blob
+                      ? 'This page uses a protected/segmented player (blob), which cannot be saved directly.'
+                      : 'Nothing detected yet. Press play on the video.')),
             for (final v in tab.videos.reversed)
               ListTile(
                 leading: const Icon(Icons.download),
@@ -117,23 +137,55 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  // Picks up <video> elements that expose a direct src (non-blob).
-  static const _videoScan = '''
+  // Injected at document start in every frame: hooks fetch/XHR and scans <video>.
+  static final _hookScript = UserScript(
+    source: r'''
 (function(){
+  if (window.__sbHooked) return; window.__sbHooked = 1;
+  var re = /\.(mp4|webm|mkv|mov|m4v|m3u8)$/i;
+  function send(u, ct){
+    try { u = new URL(u, location.href).href;
+      window.flutter_inappwebview.callHandler('video', u, ct || ''); } catch(e){}
+  }
+  function check(u, ct){
+    try {
+      var path = new URL(u, location.href).pathname;
+      if (re.test(path) || /^video\//i.test(ct||'') || /mpegurl/i.test(ct||'')) send(u, ct);
+    } catch(e){}
+  }
+  var of = window.fetch;
+  if (of) window.fetch = function(){
+    var a = arguments, u = (a[0] && a[0].url) || a[0];
+    check(String(u), '');
+    return of.apply(this, a).then(function(r){
+      try { var ct = r.headers.get('content-type') || ''; check(r.url || String(u), ct); } catch(e){}
+      return r;
+    });
+  };
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){
+    var x = this; x.__sbu = u; check(String(u), '');
+    x.addEventListener('readystatechange', function(){
+      if (x.readyState === 2) { try { check(x.responseURL || String(x.__sbu), x.getResponseHeader('content-type') || ''); } catch(e){} }
+    });
+    return oo.apply(this, arguments);
+  };
+  var blobSent = false;
   function scan(){
     document.querySelectorAll('video, video source').forEach(function(v){
       var s = v.currentSrc || v.src;
-      if (s && s.indexOf('http') === 0 && !window.__sb_seen[s]) {
-        window.__sb_seen[s] = 1;
-        window.flutter_inappwebview.callHandler('video', s);
-      }
+      if (!s) return;
+      if (s.indexOf('blob:') === 0) {
+        if (!blobSent) { blobSent = true; window.flutter_inappwebview.callHandler('blob'); }
+      } else { send(s, 'video'); }
     });
   }
-  window.__sb_seen = window.__sb_seen || {};
-  if (!window.__sb_timer) window.__sb_timer = setInterval(scan, 1500);
-  scan();
+  setInterval(scan, 1000);
 })();
-''';
+''',
+    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    forMainFrameOnly: false,
+  );
 
   void _newTab() {
     setState(() {
@@ -225,6 +277,37 @@ class _BrowserPageState extends State<BrowserPage> {
                   urlRequest: URLRequest(url: WebUri(_normalize(s))));
             },
           ),
+          actions: [
+            IconButton(
+              tooltip: 'Videos on this page',
+              icon: Badge(
+                isLabelVisible: tab.videos.isNotEmpty,
+                label: Text('${tab.videos.length}'),
+                child: const Icon(Icons.download),
+              ),
+              onPressed: _showVideos,
+            ),
+            PopupMenuButton<String>(
+              onSelected: (v) async {
+                if (v == 'ads') {
+                  setState(() => adBlock = !adBlock);
+                  for (final t in tabs) {
+                    await t.controller?.setSettings(
+                        settings: InAppWebViewSettings(
+                            contentBlockers: adBlock ? AdBlock.rules() : []));
+                    await t.controller?.reload();
+                  }
+                } else if (v == 'dl') {
+                  _openDownloads();
+                }
+              },
+              itemBuilder: (_) => [
+                CheckedPopupMenuItem(
+                    value: 'ads', checked: adBlock, child: const Text('Ad blocker')),
+                const PopupMenuItem(value: 'dl', child: Text('Downloads')),
+              ],
+            ),
+          ],
           bottom: tab.progress > 0 && tab.progress < 1
               ? PreferredSize(
                   preferredSize: const Size.fromHeight(2),
@@ -239,6 +322,7 @@ class _BrowserPageState extends State<BrowserPage> {
               InAppWebView(
                 key: ObjectKey(t),
                 initialUrlRequest: URLRequest(url: WebUri(t.initialUrl)),
+                initialUserScripts: UnmodifiableListView([_hookScript]),
                 initialSettings: InAppWebViewSettings(
                   javaScriptEnabled: true,
                   useOnLoadResource: true,
@@ -247,25 +331,35 @@ class _BrowserPageState extends State<BrowserPage> {
                   allowsInlineMediaPlayback: true,
                   supportZoom: true,
                   useShouldOverrideUrlLoading: false,
+                  contentBlockers: adBlock ? AdBlock.rules() : [],
                 ),
                 onWebViewCreated: (c) {
                   t.controller = c;
                   c.addJavaScriptHandler(
                       handlerName: 'video',
                       callback: (args) {
-                        if (args.isNotEmpty) _detect(t, args[0].toString());
+                        if (args.isNotEmpty) {
+                          _detect(t, args[0].toString(),
+                              args.length > 1 ? args[1].toString() : '');
+                        }
+                        return null;
+                      });
+                  c.addJavaScriptHandler(
+                      handlerName: 'blob',
+                      callback: (args) {
+                        if (!t.blob && mounted) setState(() => t.blob = true);
                         return null;
                       });
                 },
                 onLoadStart: (c, u) {
                   t.videos.clear();
+                  t.blob = false;
                   t.url = u?.toString() ?? '';
                   if (t == tab) setState(() => urlCtl.text = t.url);
                 },
                 onLoadStop: (c, u) async {
                   t.url = u?.toString() ?? t.url;
                   t.title = (await c.getTitle()) ?? t.url;
-                  await c.evaluateJavascript(source: _videoScan);
                   if (t == tab && mounted) setState(() => urlCtl.text = t.url);
                 },
                 onProgressChanged: (c, p) {
@@ -277,6 +371,7 @@ class _BrowserPageState extends State<BrowserPage> {
                   if (t == tab && mounted) setState(() => urlCtl.text = t.url);
                 },
                 onCreateWindow: (c, action) async {
+                  if (adBlock && action.hasGesture == false) return false;
                   setState(() {
                     tabs.add(BrowserTab(action.request.url.toString()));
                     cur = tabs.length - 1;

@@ -20,6 +20,7 @@ class DownloadTask extends ChangeNotifier {
   final String url;
   final Map<String, String> headers;
   String title;
+  bool hls = false;
   DlState state = DlState.queued;
   int received = 0;
   int total = 0; // 0 = unknown
@@ -43,9 +44,11 @@ class DownloadManager extends ChangeNotifier {
   final List<DownloadTask> tasks = [];
   int _nextId = 1;
 
-  DownloadTask add(String url, Map<String, String> headers, String title) {
+  DownloadTask add(String url, Map<String, String> headers, String title,
+      {bool hls = false}) {
     final t = DownloadTask(
         id: _nextId++, url: url, headers: headers, title: _clean(title));
+    t.hls = hls;
     tasks.insert(0, t);
     notifyListeners();
     _run(t);
@@ -87,7 +90,7 @@ class DownloadManager extends ChangeNotifier {
     try {
       final dir = await _saveDir();
       final uri = Uri.parse(t.url);
-      final isHls = uri.path.toLowerCase().endsWith('.m3u8');
+      final isHls = t.hls || uri.path.toLowerCase().endsWith('.m3u8');
       String out;
       if (isHls) {
         out = await _hls(t, dir, uri);
@@ -173,6 +176,10 @@ class DownloadManager extends ChangeNotifier {
 
       var ext = _extFromUrl(uri);
       if (ctype == 'video/webm') ext = 'webm';
+      if (ctype == 'video/quicktime') ext = 'mov';
+      if (ctype == 'video/mp4' || (ctype?.startsWith('video/') == true && !RegExp(r'\.(mp4|webm|mkv|mov|m4v)$').hasMatch(uri.path))) {
+        if (ctype != 'video/webm' && ctype != 'video/quicktime') ext = 'mp4';
+      }
       final outFile = File('${dir.path}/${t.title}_${t.id}.$ext');
 
       if (!ranges || length < 2 * 1024 * 1024) {

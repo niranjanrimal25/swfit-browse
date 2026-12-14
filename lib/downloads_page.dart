@@ -28,7 +28,7 @@ class DownloadsPage extends StatelessWidget {
                 ListenableBuilder(
                   listenable: t,
                   builder: (context, _) {
-                    final hls = t.url.toLowerCase().contains('.m3u8');
+                    final hls = t.hls || t.url.toLowerCase().contains('.m3u8');
                     String sub;
                     switch (t.state) {
                       case DlState.running:
