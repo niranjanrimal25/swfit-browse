@@ -17,9 +17,6 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - name: Patch plugin proguard for AGP 9
-        run: |
-          grep -rl "proguard-android.txt" $HOME/.pub-cache/hosted/pub.dev/*/android/build.gradle* | xargs -r sed -i "s/proguard-android.txt/proguard-android-optimize.txt/"
       - run: flutter analyze --no-fatal-infos
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
