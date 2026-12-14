@@ -1,4 +1,4 @@
-package com.example.android_swfit_browse
+package com.niranjan.swiftbrowse
 
 import io.flutter.embedding.android.FlutterActivity
 
