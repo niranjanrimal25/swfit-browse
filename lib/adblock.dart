@@ -29,6 +29,11 @@ class AdBlock {
     'adtng.com', 'adxxx.com', 'ad.doubleclick.net', 'betteradsystem.com',
     'monetag.com', 'ntvpforever.com', 'yandexadexchange.net',
     'mc.yandex.ru', 'an.yandex.ru', 'adriver.ru',
+    // popup / pop-under networks
+    'onclicka.com', 'poptm.com', 'popundertotal.com', 'adsco.re', 'adfoc.us',
+    'adshort.co', 'clickaine.com', 'yllix.com', 'adzestocp.com', 'hotwords.com',
+    'adkernel.com', 'servingcdn.net', 'recreativ.ru', 'gloacm.com',
+    'vidoomy.com', 'galaksion.com', 'yesadvertising.com', 'adplugg.com',
   ];
 
   static const cosmetic = [

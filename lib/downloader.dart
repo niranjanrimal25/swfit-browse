@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -21,6 +22,7 @@ class DownloadTask extends ChangeNotifier {
   final Map<String, String> headers;
   String title;
   bool hls = false;
+  bool dash = false;
   DlState state = DlState.queued;
   int received = 0;
   int total = 0; // 0 = unknown
@@ -31,6 +33,12 @@ class DownloadTask extends ChangeNotifier {
 
   double? get progress => total > 0 ? (received / total).clamp(0, 1) : null;
 
+  /// Estimated seconds left based on the current speed.
+  int? get etaSeconds =>
+      speed > 0 && total > 0 && received < total
+          ? ((total - received) / speed).ceil()
+          : null;
+
   void update() => notifyListeners();
 }
 
@@ -38,17 +46,18 @@ class DownloadManager extends ChangeNotifier {
   DownloadManager._();
   static final DownloadManager instance = DownloadManager._();
 
-  static const int connections = 8;
-  static const int hlsWorkers = 8;
+  static const int connections = 16;
+  static const int hlsWorkers = 16;
 
   final List<DownloadTask> tasks = [];
   int _nextId = 1;
 
   DownloadTask add(String url, Map<String, String> headers, String title,
-      {bool hls = false}) {
+      {bool hls = false, bool dash = false}) {
     final t = DownloadTask(
         id: _nextId++, url: url, headers: headers, title: _clean(title));
     t.hls = hls;
+    t.dash = dash;
     tasks.insert(0, t);
     notifyListeners();
     _run(t);
@@ -59,6 +68,20 @@ class DownloadManager extends ChangeNotifier {
     t.canceled = true;
     t.state = DlState.canceled;
     t.update();
+    notifyListeners();
+  }
+
+  void remove(DownloadTask t) {
+    tasks.remove(t);
+    notifyListeners();
+  }
+
+  void clearFinished() {
+    tasks.removeWhere((t) =>
+        t.state == DlState.done ||
+        t.state == DlState.failed ||
+        t.state == DlState.canceled);
+    notifyListeners();
   }
 
   String _clean(String s) {
@@ -83,20 +106,25 @@ class DownloadManager extends ChangeNotifier {
   Future<void> _run(DownloadTask t) async {
     t.state = DlState.running;
     t.update();
-    // speed meter
+    // speed meter (smoothed)
     int last = 0;
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      t.speed = (t.received - last).toDouble();
+      final instant = (t.received - last).toDouble();
       last = t.received;
+      t.speed = t.speed == 0 ? instant : t.speed * 0.5 + instant * 0.5;
       t.update();
     });
     try {
       final dir = await _saveDir();
       final uri = Uri.parse(t.url);
-      final isHls = t.hls || uri.path.toLowerCase().endsWith('.m3u8');
+      final path = uri.path.toLowerCase();
+      final isHls = t.hls || path.endsWith('.m3u8');
+      final isDash = t.dash || path.endsWith('.mpd');
       String out;
       if (isHls) {
         out = await _hls(t, dir, uri);
+      } else if (isDash) {
+        out = await _dash(t, dir, uri);
       } else {
         out = await _direct(t, dir, uri);
       }
@@ -104,10 +132,8 @@ class DownloadManager extends ChangeNotifier {
       t.path = out;
       t.state = DlState.done;
       final lower = out.toLowerCase();
-      if (lower.endsWith('.mp4') ||
-          lower.endsWith('.mkv') ||
-          lower.endsWith('.webm') ||
-          lower.endsWith('.mov')) {
+      if (RegExp(r'\.(mp4|mkv|webm|mov|m4v|avi|flv|wmv|mpg|mpeg|3gp|3g2|ts|ogv|m2ts)$')
+          .hasMatch(lower)) {
         try {
           await Gal.putVideo(out);
         } catch (_) {}
@@ -128,8 +154,9 @@ class DownloadManager extends ChangeNotifier {
   HttpClient _client() {
     final c = HttpClient();
     c.connectionTimeout = const Duration(seconds: 20);
+    c.idleTimeout = const Duration(seconds: 15);
     c.autoUncompress = false;
-    c.maxConnectionsPerHost = 32;
+    c.maxConnectionsPerHost = 64;
     return c;
   }
 
@@ -148,7 +175,9 @@ class DownloadManager extends ChangeNotifier {
   }
 
   String _extFromUrl(Uri u, {String def = 'mp4'}) {
-    final m = RegExp(r'\.(mp4|webm|mkv|mov|m4v|ts)$', caseSensitive: false)
+    final m = RegExp(
+            r'\.(mp4|webm|mkv|mov|m4v|ts|avi|flv|wmv|mpg|mpeg|3gp|3g2|m2ts|mts|ogv|vob)$',
+            caseSensitive: false)
         .firstMatch(u.path);
     return m != null ? m.group(1)!.toLowerCase() : def;
   }
@@ -177,12 +206,28 @@ class DownloadManager extends ChangeNotifier {
       t.total = length;
       t.update();
 
-      var ext = _extFromUrl(uri);
-      if (ctype == 'video/webm') ext = 'webm';
-      if (ctype == 'video/quicktime') ext = 'mov';
-      if (ctype == 'video/mp4' || (ctype?.startsWith('video/') == true && !RegExp(r'\.(mp4|webm|mkv|mov|m4v)$').hasMatch(uri.path))) {
-        if (ctype != 'video/webm' && ctype != 'video/quicktime') ext = 'mp4';
+      var ext = _extFromUrl(uri, def: '');
+      const byType = {
+        'video/webm': 'webm',
+        'video/quicktime': 'mov',
+        'video/x-flv': 'flv',
+        'video/flv': 'flv',
+        'video/x-msvideo': 'avi',
+        'video/avi': 'avi',
+        'video/3gpp': '3gp',
+        'video/3gpp2': '3g2',
+        'video/mpeg': 'mpg',
+        'video/mp2t': 'ts',
+        'video/ogg': 'ogv',
+        'video/x-ms-wmv': 'wmv',
+      };
+      if (ctype != null && byType.containsKey(ctype)) {
+        ext = byType[ctype]!;
+      } else if (ctype == 'video/mp4' ||
+          (ctype != null && ctype.startsWith('video/') && ext.isEmpty)) {
+        ext = 'mp4';
       }
+      if (ext.isEmpty) ext = 'mp4';
       final outFile = File('${dir.path}/${t.title}_${t.id}.$ext');
 
       if (!ranges || length < 2 * 1024 * 1024) {
@@ -198,7 +243,10 @@ class DownloadManager extends ChangeNotifier {
         return outFile.path;
       }
 
-      final n = connections;
+      // Adaptive parallelism: more connections for bigger files.
+      final n = length < 8 << 20
+          ? 4
+          : (length < 40 << 20 ? 8 : connections);
       final partSize = (length / n).ceil();
       final tmp = await Directory('${dir.path}/.tmp_${t.id}').create();
       final parts = <File>[];
@@ -254,6 +302,44 @@ class DownloadManager extends ChangeNotifier {
     throw Exception('Part failed after retries');
   }
 
+  // ---------- Shared segment download (HLS / DASH) ----------
+  Future<void> _segments(
+      DownloadTask t, HttpClient c, List<Uri> all, Directory tmp) async {
+    var next = 0;
+    Future<void> worker() async {
+      while (!t.canceled) {
+        final i = next++;
+        if (i >= all.length) return;
+        final f = File('${tmp.path}/s$i');
+        for (var a = 0; a < 5; a++) {
+          try {
+            final res = await _get(c, all[i], t.headers);
+            final sink = f.openWrite();
+            await sink.addStream(res);
+            await sink.close();
+            break;
+          } catch (e) {
+            if (a == 4) rethrow;
+            await Future.delayed(Duration(milliseconds: 400 * (a + 1)));
+          }
+        }
+        t.received += 1000;
+      }
+    }
+
+    await Future.wait(List.generate(hlsWorkers, (_) => worker()));
+  }
+
+  Future<String> _concat(List<Uri> all, Directory tmp, File out) async {
+    final sink = out.openWrite();
+    for (var i = 0; i < all.length; i++) {
+      await sink.addStream(File('${tmp.path}/s$i').openRead());
+    }
+    await sink.close();
+    await tmp.delete(recursive: true);
+    return out.path;
+  }
+
   // ---------- HLS ----------
   Future<String> _text(HttpClient c, Uri u, Map<String, String> h) async {
     final res = await _get(c, u, h);
@@ -261,7 +347,7 @@ class DownloadManager extends ChangeNotifier {
     await for (final x in res) {
       b.add(x);
     }
-    return String.fromCharCodes(b.takeBytes());
+    return utf8.decode(b.takeBytes(), allowMalformed: true);
   }
 
   Future<String> _hls(DownloadTask t, Directory dir, Uri uri) async {
@@ -318,41 +404,39 @@ class DownloadManager extends ChangeNotifier {
       t.update();
 
       final tmp = await Directory('${dir.path}/.tmp_${t.id}').create();
-      var next = 0;
-      Future<void> worker() async {
-        while (!t.canceled) {
-          final i = next++;
-          if (i >= all.length) return;
-          final f = File('${tmp.path}/s$i');
-          for (var a = 0; a < 5; a++) {
-            try {
-              final res = await _get(c, all[i], t.headers);
-              final sink = f.openWrite();
-              await sink.addStream(res);
-              await sink.close();
-              break;
-            } catch (e) {
-              if (a == 4) rethrow;
-              await Future.delayed(Duration(milliseconds: 400 * (a + 1)));
-            }
-          }
-          t.received += 1000;
-        }
-      }
-
-      await Future.wait(List.generate(hlsWorkers, (_) => worker()));
+      await _segments(t, c, all, tmp);
       final out = File('${dir.path}/${t.title}_${t.id}.$ext');
       if (t.canceled) {
         await tmp.delete(recursive: true);
         return out.path;
       }
-      final sink = out.openWrite();
-      for (var i = 0; i < all.length; i++) {
-        await sink.addStream(File('${tmp.path}/s$i').openRead());
+      return await _concat(all, tmp, out);
+    } finally {
+      c.close(force: true);
+    }
+  }
+
+  // ---------- MPEG-DASH ----------
+  Future<String> _dash(DownloadTask t, Directory dir, Uri uri) async {
+    final c = _client();
+    try {
+      final text = await _text(c, uri, t.headers);
+      final mpd = _parseMpd(text, uri);
+      final all = <Uri>[if (mpd.init != null) mpd.init!, ...mpd.segments];
+
+      // progress by segment count (total unknown in bytes)
+      t.total = all.length * 1000;
+      t.received = 0;
+      t.update();
+
+      final tmp = await Directory('${dir.path}/.tmp_${t.id}').create();
+      await _segments(t, c, all, tmp);
+      final out = File('${dir.path}/${t.title}_${t.id}.mp4');
+      if (t.canceled) {
+        await tmp.delete(recursive: true);
+        return out.path;
       }
-      await sink.close();
-      await tmp.delete(recursive: true);
-      return out.path;
+      return await _concat(all, tmp, out);
     } finally {
       c.close(force: true);
     }
@@ -360,7 +444,7 @@ class DownloadManager extends ChangeNotifier {
 
   // ---------- Probing (size / duration) ----------
   static Future<VideoInfo> probe(String url, Map<String, String> headers,
-      {bool hls = false}) async {
+      {bool hls = false, bool dash = false}) async {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     c.autoUncompress = false;
     try {
@@ -374,20 +458,20 @@ class DownloadManager extends ChangeNotifier {
         return r;
       }
 
-      if (hls || uri.path.toLowerCase().endsWith('.m3u8')) {
-        Future<String> text(Uri u) async {
-          final r = await get(u);
-          if (r.statusCode >= 400) {
-            await r.drain();
-            throw HttpException('HTTP ${r.statusCode}');
-          }
-          final b = BytesBuilder();
-          await for (final x in r) {
-            b.add(x);
-          }
-          return String.fromCharCodes(b.takeBytes());
+      Future<String> text(Uri u) async {
+        final r = await get(u);
+        if (r.statusCode >= 400) {
+          await r.drain();
+          throw HttpException('HTTP ${r.statusCode}');
         }
+        final b = BytesBuilder();
+        await for (final x in r) {
+          b.add(x);
+        }
+        return utf8.decode(b.takeBytes(), allowMalformed: true);
+      }
 
+      if (hls || uri.path.toLowerCase().endsWith('.m3u8')) {
         var pl = uri;
         var body = await text(pl);
         int bw = 0;
@@ -432,6 +516,18 @@ class DownloadManager extends ChangeNotifier {
             resolution: res);
       }
 
+      if (dash || uri.path.toLowerCase().endsWith('.mpd')) {
+        final body = await text(uri);
+        final mpd = _parseMpd(body, uri);
+        return VideoInfo(
+            duration: mpd.duration > 0 ? mpd.duration : null,
+            size: (mpd.duration > 0 && mpd.bandwidth > 0)
+                ? (mpd.duration * mpd.bandwidth / 8).round()
+                : null,
+            sizeIsEstimate: true,
+            resolution: mpd.resolution);
+      }
+
       final r = await get(uri, range: 'bytes=0-0');
       int? size;
       if (r.statusCode == 206) {
@@ -465,4 +561,247 @@ class VideoInfo {
   final String? resolution;
   final bool sizeIsEstimate;
   final String? error;
+}
+
+// ---------- MPEG-DASH manifest parsing (regex based) ----------
+
+class _MpdInfo {
+  _MpdInfo(
+      this.init, this.segments, this.duration, this.bandwidth, this.resolution);
+  final Uri? init;
+  final List<Uri> segments;
+  final double duration;
+  final int bandwidth;
+  final String? resolution;
+}
+
+class _SegSet {
+  _SegSet(this.init, this.segs);
+  final Uri? init;
+  final List<Uri> segs;
+}
+
+double? _iso8601Dur(String? s) {
+  if (s == null) return null;
+  final m = RegExp(
+          r'^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?([\d.]+)?S?)?$')
+      .firstMatch(s.trim());
+  if (m == null) return null;
+  double g(int i) => double.tryParse(m.group(i) ?? '') ?? 0;
+  return g(1) * 31536000 +
+      g(2) * 2592000 +
+      g(3) * 86400 +
+      g(4) * 3600 +
+      g(5) * 60 +
+      g(6);
+}
+
+String _tpl(String t, String repId, int bandwidth, int number, int time) {
+  var s = t.replaceAll(r'$$', '\u0000');
+  s = s.replaceAll(r'$RepresentationID$', repId);
+  s = s.replaceAll(r'$Bandwidth$', '$bandwidth');
+  s = s.replaceAllMapped(RegExp(r'\$Number(%0(\d+)d)?\$'), (m) {
+    final pad = int.tryParse(m.group(2) ?? '') ?? 0;
+    final v = '$number';
+    return v.length < pad ? v.padLeft(pad, '0') : v;
+  });
+  s = s.replaceAllMapped(RegExp(r'\$Time(%0(\d+)d)?\$'), (m) {
+    final pad = int.tryParse(m.group(2) ?? '') ?? 0;
+    final v = '$time';
+    return v.length < pad ? v.padLeft(pad, '0') : v;
+  });
+  return s.replaceAll('\u0000', r'$');
+}
+
+Uri _mpdBase(String scope, Uri current) {
+  var b = current;
+  for (final m in RegExp(r'<BaseURL[^>]*>([^<]+)</BaseURL>').allMatches(scope)) {
+    b = b.resolve(m.group(1)!.trim());
+  }
+  return b;
+}
+
+_SegSet? _mpdSegments(
+    String repAttrs, String repBody, String setBody, Uri docBase, double totalDur) {
+  final repId = RegExp(r'\sid="([^"]+)"').firstMatch(repAttrs)?.group(1) ?? '';
+  final bandwidth =
+      int.tryParse(RegExp(r'bandwidth="(\d+)"').firstMatch(repAttrs)?.group(1) ?? '') ??
+          0;
+
+  for (final scope in [repBody, setBody]) {
+    final scopeBase = _mpdBase(scope, docBase);
+
+    // <SegmentList> with literal segment URLs
+    final sl =
+        RegExp(r'<SegmentList\b([^>]*)>(.*?)</SegmentList>', dotAll: true)
+            .firstMatch(scope);
+    if (sl != null) {
+      final slBody = sl.group(2)!;
+      Uri? initU;
+      final initM = RegExp(r'<Initialization\b([^>]*?)/?>').firstMatch(slBody);
+      if (initM != null) {
+        final src = RegExp(r'sourceURL="([^"]+)"')
+            .firstMatch(initM.group(1)!)
+            ?.group(1);
+        if (src != null) initU = scopeBase.resolve(src);
+      }
+      final segs = <Uri>[];
+      for (final m in RegExp(r'<SegmentURL\b([^>]*?)/?>').allMatches(slBody)) {
+        final media =
+            RegExp(r'media="([^"]+)"').firstMatch(m.group(1)!)?.group(1);
+        if (media != null) {
+          segs.add(scopeBase.resolve(_tpl(media, repId, bandwidth, 0, 0)));
+        }
+      }
+      if (segs.isNotEmpty) return _SegSet(initU, segs);
+      continue;
+    }
+
+    // <SegmentTemplate> with $Number$ / $Time$ placeholders
+    final st = RegExp(r'<SegmentTemplate\b([^>]*?)(?:/>|>(.*?)</SegmentTemplate>)',
+            dotAll: true)
+        .firstMatch(scope);
+    if (st != null) {
+      final attrs = st.group(1)!;
+      final body = st.group(2) ?? '';
+      final media = RegExp(r'\smedia="([^"]+)"').firstMatch(attrs)?.group(1);
+      if (media == null) continue;
+      final initTpl =
+          RegExp(r'\sinitialization="([^"]+)"').firstMatch(attrs)?.group(1);
+      final timescale =
+          int.tryParse(RegExp(r'\stimescale="(\d+)"').firstMatch(attrs)?.group(1) ?? '') ??
+              1;
+      final startNumber = int.tryParse(
+              RegExp(r'\sstartNumber="(\d+)"').firstMatch(attrs)?.group(1) ?? '') ??
+          1;
+      final segDur =
+          int.tryParse(RegExp(r'\sduration="(\d+)"').firstMatch(attrs)?.group(1) ?? '');
+
+      final times = <int>[];
+      final tl = RegExp(r'<SegmentTimeline>(.*?)</SegmentTimeline>', dotAll: true)
+          .firstMatch(body);
+      if (tl != null) {
+        var t = 0;
+        for (final s in RegExp(r'<S\b([^>]*?)/?>').allMatches(tl.group(1)!)) {
+          final a = s.group(1)!;
+          final d =
+              int.tryParse(RegExp(r'\sd="(\d+)"').firstMatch(a)?.group(1) ?? '') ?? 0;
+          if (d <= 0) continue;
+          final tt = int.tryParse(RegExp(r'\st="(\d+)"').firstMatch(a)?.group(1) ?? '');
+          if (tt != null) t = tt;
+          var r = int.tryParse(RegExp(r'\sr="(-?\d+)"').firstMatch(a)?.group(1) ?? '') ??
+              0;
+          if (r < 0) {
+            final ticks = (totalDur * timescale).round();
+            if (ticks <= 0) return null;
+            r = ((ticks - t) / d).ceil() - 1;
+          }
+          for (var k = 0; k <= r; k++) {
+            times.add(t);
+            t += d;
+          }
+        }
+      } else if (segDur != null && segDur > 0 && totalDur > 0) {
+        final n = (totalDur * timescale / segDur).ceil();
+        for (var i = 0; i < n; i++) {
+          times.add(i * segDur);
+        }
+      }
+      if (times.isEmpty) continue;
+
+      final segs = <Uri>[];
+      for (var i = 0; i < times.length; i++) {
+        segs.add(
+            scopeBase.resolve(_tpl(media, repId, bandwidth, startNumber + i, times[i])));
+      }
+      Uri? initU;
+      if (initTpl != null) {
+        initU = scopeBase.resolve(_tpl(initTpl, repId, bandwidth, 0, 0));
+      }
+      return _SegSet(initU, segs);
+    }
+  }
+  return null;
+}
+
+_MpdInfo _parseMpd(String text, Uri base) {
+  if (RegExp(r'schemeIdUri="urn:uuid:edef8ba9', caseSensitive: false)
+      .hasMatch(text)) {
+    throw Exception('Encrypted stream (DRM) is not supported');
+  }
+
+  final periodDur = _iso8601Dur(
+          RegExp(r'<Period[^>]*\sduration="([^"]+)"').firstMatch(text)?.group(1)) ??
+      0;
+  final mpdDur = _iso8601Dur(
+          RegExp(r'mediaPresentationDuration="([^"]+)"').firstMatch(text)?.group(1)) ??
+      0;
+  final totalDur = periodDur > 0 ? periodDur : mpdDur;
+
+  // BaseURL chain at MPD / Period level (everything before the first AdaptationSet).
+  final docBase = _mpdBase(text.split('<AdaptationSet').first, base);
+
+  _SegSet? best;
+  var bestScore = -1;
+  var bestBw = 0;
+  String? res;
+  String? codecs;
+  var sawAudio = false;
+
+  final setRe = RegExp(r'<AdaptationSet\b([^>]*)>(.*?)</AdaptationSet>', dotAll: true);
+  final repRe = RegExp(r'<Representation\b([^>]*?)(?:/>|>(.*?)</Representation>)',
+      dotAll: true);
+
+  for (final set in setRe.allMatches(text)) {
+    final combined = '${set.group(1)}${set.group(2)}';
+    final hasVideo = RegExp(
+            r'mimeType="video|width="\d+"|codecs="[^"]*(avc|vp0?9|hev|hvc|av01|mp4v)',
+            caseSensitive: false)
+        .hasMatch(combined);
+    final hasAudio = RegExp(
+            r'mimeType="audio|codecs="[^"]*(mp4a|opus|ac-?3|ec-?3|vorbis)',
+            caseSensitive: false)
+        .hasMatch(combined);
+    if (hasAudio && !hasVideo) {
+      sawAudio = true;
+      continue;
+    }
+    if (!hasVideo) continue;
+
+    for (final rep in repRe.allMatches(set.group(2)!)) {
+      final attrs = rep.group(1) ?? '';
+      final body = rep.group(2) ?? '';
+      final bw =
+          int.tryParse(RegExp(r'bandwidth="(\d+)"').firstMatch(attrs)?.group(1) ?? '') ??
+              0;
+      final w = int.tryParse(
+              RegExp(r'width="(\d+)"').firstMatch(attrs + body)?.group(1) ?? '') ??
+          0;
+      final h = int.tryParse(
+              RegExp(r'height="(\d+)"').firstMatch(attrs + body)?.group(1) ?? '') ??
+          0;
+      // Prefer bandwidth; fall back to pixel count when bandwidth is absent.
+      final score = bw > 0 ? bw * 1000000 + w * h : w * h;
+      if (score <= bestScore) continue;
+      final parsed = _mpdSegments(attrs, body, set.group(2)!, docBase, totalDur);
+      if (parsed == null) continue;
+      bestScore = score;
+      bestBw = bw;
+      best = parsed;
+      res = (w > 0 && h > 0) ? '${w}x$h' : null;
+      codecs = RegExp(r'codecs="([^"]+)"').firstMatch(attrs)?.group(1);
+    }
+  }
+
+  if (best == null || best.segs.isEmpty) {
+    throw Exception('No downloadable video track in DASH manifest');
+  }
+  if (sawAudio &&
+      codecs != null &&
+      !RegExp(r'mp4a|opus|ac-?3|ec-?3|vorbis|,', caseSensitive: false)
+          .hasMatch(codecs)) {
+    throw Exception(
+        'This DASH stream has separate audio and video tracks, which is not supported');
+  }
+  return _MpdInfo(best.init, best.segs, totalDur, bestBw, res);
 }

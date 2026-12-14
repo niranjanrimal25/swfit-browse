@@ -10,7 +10,7 @@ import 'downloads_page.dart';
 class DetectedVideo {
   DetectedVideo(this.url, this.kind);
   final String url;
-  final String kind; // MP4, WEBM, HLS, VIDEO ...
+  final String kind; // MP4, WEBM, HLS, DASH, VIDEO ...
   VideoInfo? info;
   bool probing = false;
 }
@@ -35,6 +35,7 @@ class BrowserPage extends StatefulWidget {
 
 class _BrowserPageState extends State<BrowserPage> {
   static const home = 'https://www.google.com';
+  static const _accent = Color(0xFF8AB4F8);
   final tabs = <BrowserTab>[BrowserTab(home)];
   int cur = 0;
   final urlCtl = TextEditingController();
@@ -42,26 +43,44 @@ class _BrowserPageState extends State<BrowserPage> {
 
   BrowserTab get tab => tabs[cur];
 
-  static final _videoRe =
-      RegExp(r'\.(mp4|webm|mkv|mov|m4v|m3u8)$', caseSensitive: false);
+  static final _videoRe = RegExp(
+      r'\.(mp4|webm|mkv|mov|m4v|m3u8|mpd|avi|flv|wmv|mpg|mpeg|3gp|3g2|ogv|m2ts|ts)$',
+      caseSensitive: false);
   bool adBlock = true;
 
   void _detect(BrowserTab t, String url, [String ct = '']) {
     if (!url.startsWith('http')) return;
     final uri = Uri.tryParse(url);
     if (uri == null) return;
+    final p = uri.path.toLowerCase();
+    // Never surface fragmented-media chunks (individual DASH/CMAF parts).
+    if (p.endsWith('.m4s') ||
+        p.endsWith('.cmfv') ||
+        p.endsWith('.cmfa') ||
+        p.endsWith('.cmft')) {
+      return;
+    }
+    // Skip HLS transport-stream parts, but keep standalone .ts files.
+    if (p.endsWith('.ts') &&
+        RegExp(r'segment|chunk|frag|/\d{3,}', caseSensitive: false)
+            .hasMatch('${uri.path}?${uri.query}')) {
+      return;
+    }
     final m = _videoRe.firstMatch(uri.path);
     final ctl = ct.toLowerCase();
     String? kind;
     if (m != null) {
       kind = m.group(1)!.toUpperCase();
       if (kind == 'M3U8') kind = 'HLS';
+      if (kind == 'MPD') kind = 'DASH';
     } else if (ctl.contains('mpegurl')) {
       kind = 'HLS';
+    } else if (ctl.contains('dash+xml')) {
+      kind = 'DASH';
     } else if (ctl.startsWith('video/')) {
       kind = ctl.contains('webm') ? 'WEBM' : 'MP4';
     } else if (ctl == 'video') {
-      kind = 'VIDEO'; // seen as a <video> source, type unknown
+      kind = 'VIDEO'; // seen as a <video> source or page metadata
     }
     if (kind == null) return;
     if (t.videos.any((v) => v.url == url)) return;
@@ -137,10 +156,23 @@ class _BrowserPageState extends State<BrowserPage> {
     return h > 0 ? '$h:${two(m)}:${two(sec)}' : '$m:${two(sec)}';
   }
 
+  IconData _kindIcon(String kind) {
+    switch (kind) {
+      case 'HLS':
+      case 'DASH':
+        return Icons.cell_tower;
+      case 'VIDEO':
+        return Icons.ondemand_video;
+      default:
+        return Icons.movie;
+    }
+  }
+
   Future<void> _download(DetectedVideo v) async {
     final h = await _headers(tab, v.url);
     final title = await _videoTitle(tab);
-    DownloadManager.instance.add(v.url, h, title, hls: v.kind == 'HLS');
+    DownloadManager.instance.add(v.url, h, title,
+        hls: v.kind == 'HLS', dash: v.kind == 'DASH');
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -152,6 +184,16 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _openDownloads() => Navigator.push(
       context, MaterialPageRoute(builder: (_) => const DownloadsPage()));
+
+  void _toggleAdBlock() async {
+    setState(() => adBlock = !adBlock);
+    for (final t in tabs) {
+      await t.controller?.setSettings(
+          settings: InAppWebViewSettings(
+              contentBlockers: adBlock ? AdBlock.rules() : []));
+      await t.controller?.reload();
+    }
+  }
 
   void _showVideos() {
     final t = tab;
@@ -167,7 +209,7 @@ class _BrowserPageState extends State<BrowserPage> {
               () async {
                 final h = await _headers(t, v.url);
                 v.info = await DownloadManager.probe(v.url, h,
-                    hls: v.kind == 'HLS');
+                    hls: v.kind == 'HLS', dash: v.kind == 'DASH');
                 if (ctx.mounted) setS(() {});
               }();
             }
@@ -175,48 +217,171 @@ class _BrowserPageState extends State<BrowserPage> {
           return SafeArea(
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.8),
               child: ListView(
                 shrinkWrap: true,
                 children: [
-                  ListTile(
-                    title: const Text('Videos found on this page'),
-                    subtitle: t.duration != null
-                        ? Text(
-                            'Playing video length: ${_fmtDur(t.duration!)}. Compare with the length/size below to pick the full video.')
-                        : null,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text('Videos on this page',
+                              style: Theme.of(ctx)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600)),
+                        ),
+                        if (t.videos.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: _accent.withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text('${t.videos.length}',
+                                style: const TextStyle(
+                                    color: _accent,
+                                    fontWeight: FontWeight.w600)),
+                          ),
+                      ],
+                    ),
                   ),
-                  if (t.videos.isEmpty)
-                    ListTile(
-                        title: Text(t.blob
-                            ? 'This page uses a protected/segmented player (blob), which cannot be saved directly.'
-                            : 'Nothing detected yet. Press play on the video.')),
+                  if (t.duration != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: Text(
+                        'Playing video length: ${_fmtDur(t.duration!)}. Compare with the length/size below to pick the full video.',
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    ),
+                  if (t.blob)
+                    Container(
+                      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.orange.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.info_outline,
+                              size: 20, color: Colors.orange),
+                          SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'This page uses a protected/segmented player (blob), which cannot be saved directly.',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (t.videos.isEmpty && !t.blob)
+                    Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        children: [
+                          Icon(Icons.videocam_off,
+                              size: 48, color: Colors.white24),
+                          const SizedBox(height: 12),
+                          Text('Nothing detected yet. Press play on the video.',
+                              style: Theme.of(ctx).textTheme.bodyMedium),
+                        ],
+                      ),
+                    ),
                   for (final v in t.videos.reversed)
                     Builder(builder: (_) {
                       final i = v.info;
-                      final parts = <String>[v.kind == 'HLS' ? 'Stream' : v.kind];
+                      final pills = <Widget>[];
+                      Widget pill(String text, {bool accent = false}) =>
+                          Container(
+                            margin: const EdgeInsets.only(right: 6, bottom: 6),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: accent
+                                  ? _accent.withValues(alpha: 0.15)
+                                  : Colors.white.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(text,
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: accent ? _accent : Colors.white70)),
+                          );
+                      pills.add(pill(v.kind == 'HLS'
+                          ? 'Stream'
+                          : v.kind == 'DASH'
+                              ? 'DASH'
+                              : v.kind));
                       if (i == null) {
-                        parts.add('checking size...');
+                        pills.add(pill('checking size...'));
                       } else if (i.error != null) {
-                        parts.add('size unavailable');
+                        pills.add(pill('size unavailable'));
                       } else {
-                        if (i.resolution != null) parts.add(i.resolution!);
-                        if (i.duration != null) parts.add(_fmtDur(i.duration!));
+                        if (i.resolution != null) {
+                          pills.add(pill(i.resolution!, accent: true));
+                        }
+                        if (i.duration != null) pills.add(pill(_fmtDur(i.duration!)));
                         if (i.size != null) {
-                          parts.add('${i.sizeIsEstimate ? '~' : ''}${_fmtSize(i.size!)}');
+                          pills.add(pill(
+                              '${i.sizeIsEstimate ? '~' : ''}${_fmtSize(i.size!)}'));
                         }
                       }
-                      return ListTile(
-                        leading: const Icon(Icons.download),
-                        title: Text(parts.join('  •  ')),
-                        subtitle: Text(v.url,
-                            maxLines: 2, overflow: TextOverflow.ellipsis),
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          _download(v);
-                        },
+                      return Card(
+                        margin: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 4),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _download(v);
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Row(
+                              children: [
+                                CircleAvatar(
+                                  backgroundColor: _accent.withValues(alpha: 0.15),
+                                  child: Icon(_kindIcon(v.kind),
+                                      color: _accent, size: 20),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Wrap(children: pills),
+                                      const SizedBox(height: 2),
+                                      Text(v.url,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(ctx)
+                                              .textTheme
+                                              .bodySmall
+                                              ?.copyWith(color: Colors.white54)),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                IconButton.filledTonal(
+                                  icon: const Icon(Icons.download, size: 20),
+                                  tooltip: 'Download',
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _download(v);
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       );
                     }),
+                  const SizedBox(height: 16),
                 ],
               ),
             ),
@@ -226,22 +391,39 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  // Injected at document start in every frame: hooks fetch/XHR and scans <video>.
+  // Injected at document start in every frame:
+  // hooks fetch/XHR, scans <video>, blocks popups and dialog spam,
+  // and sniffs video URLs out of page metadata and player scripts.
   static final _hookScript = UserScript(
     source: r'''
 (function(){
   if (window.__sbHooked) return; window.__sbHooked = 1;
-  var re = /\.(mp4|webm|mkv|mov|m4v|m3u8)$/i;
+  var re = /\.(mp4|webm|mkv|mov|m4v|m3u8|mpd|avi|flv|wmv|mpg|mpeg|3gp|3g2|ogv|m2ts|ts)$/i;
+  var fragExt = /\.(m4s|cmfv|cmfa|cmft)$/i;
+  var segLike = /(segment|chunk|frag|\/\d{3,})/i;
+  var seen = {};
   function send(u, ct){
-    try { u = new URL(u, location.href).href;
-      window.flutter_inappwebview.callHandler('video', u, ct || ''); } catch(e){}
+    try {
+      u = new URL(u, location.href).href;
+      if (seen[u]) return; seen[u] = 1;
+      window.flutter_inappwebview.callHandler('video', u, ct || '');
+    } catch(e){}
   }
   function check(u, ct){
     try {
-      var path = new URL(u, location.href).pathname;
-      if (re.test(path) || /^video\//i.test(ct||'') || /mpegurl/i.test(ct||'')) send(u, ct);
+      var full = String(u);
+      var uu = new URL(full, location.href);
+      var path = uu.pathname;
+      if (fragExt.test(path)) return;
+      if (/\.ts$/i.test(path) && segLike.test(path + uu.search)) return;
+      if (re.test(path) || /mpegurl|dash\+xml/i.test(ct||'')) { send(full, ct); return; }
+      if (/^video\//i.test(ct||'')) {
+        if (segLike.test(path + uu.search)) return;
+        send(full, ct);
+      }
     } catch(e){}
   }
+  // ---- network hooks: detect video requests anywhere on the page
   var of = window.fetch;
   if (of) window.fetch = function(){
     var a = arguments, u = (a[0] && a[0].url) || a[0];
@@ -259,6 +441,25 @@ class _BrowserPageState extends State<BrowserPage> {
     });
     return oo.apply(this, arguments);
   };
+  // ---- popup blocker: only allow window.open right after a real user gesture
+  var lastUser = 0;
+  ['pointerdown','keydown','touchstart','mousedown','click'].forEach(function(ev){
+    window.addEventListener(ev, function(){ lastUser = Date.now(); }, true);
+  });
+  var ow = window.open;
+  window.open = function(){
+    if (Date.now() - lastUser > 1500) return null;
+    return ow.apply(window, arguments);
+  };
+  // ---- dialog spam cap (alert/confirm/prompt)
+  ['alert','confirm','prompt'].forEach(function(fn){
+    var o = window[fn], n = 0;
+    window[fn] = function(){
+      if (++n > 3) return fn === 'confirm' ? false : (fn === 'prompt' ? null : undefined);
+      return o.apply(window, arguments);
+    };
+  });
+  // ---- video element scan + playing duration
   var blobSent = false;
   function scan(){
     document.querySelectorAll('video, video source').forEach(function(v){
@@ -278,7 +479,34 @@ class _BrowserPageState extends State<BrowserPage> {
     if (best > 0 && Math.abs(best - lastDur) > 1) { lastDur = best;
       window.flutter_inappwebview.callHandler('dur', best); }
   }
+  // ---- deep scan: page metadata, JSON-LD, inline player scripts
+  function deep(){
+    document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"],meta[itemprop="contentUrl"]').forEach(function(m){
+      var c = m.getAttribute('content'); if (c) send(c, 'video');
+    });
+    document.querySelectorAll('script[type="application/ld+json"]').forEach(function(s){
+      try {
+        var o = JSON.parse(s.textContent || '');
+        (function walk(x, d){
+          if (!x || d > 4) return;
+          if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) walk(x[i], d + 1); return; }
+          if (typeof x === 'object') {
+            if (typeof x.contentUrl === 'string') send(x.contentUrl, 'video');
+            for (var k in x) walk(x[k], d + 1);
+          }
+        })(o, 0);
+      } catch(e){}
+    });
+    document.querySelectorAll('script:not([src])').forEach(function(s){
+      var t = (s.textContent || '').replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+      if (!t || t.length > 2000000) return;
+      var m = t.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|webm|m3u8|mpd|mkv|mov|m4v|flv|avi|3gp)(?:\?[^"'\s\\]*)?/gi) || [];
+      for (var i = 0; i < m.length && i < 40; i++) send(m[i], '');
+    });
+  }
+  deep();
   setInterval(function(){ scan(); dur(); }, 1000);
+  setInterval(deep, 5000);
 })();
 ''',
     injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -302,7 +530,9 @@ class _BrowserPageState extends State<BrowserPage> {
             shrinkWrap: true,
             children: [
               ListTile(
-                leading: const Icon(Icons.add),
+                leading: const CircleAvatar(
+                    backgroundColor: Color(0xFF232B36),
+                    child: Icon(Icons.add, color: _accent)),
                 title: const Text('New tab'),
                 onTap: () {
                   Navigator.pop(ctx);
@@ -312,7 +542,14 @@ class _BrowserPageState extends State<BrowserPage> {
               for (var i = 0; i < tabs.length; i++)
                 ListTile(
                   selected: i == cur,
-                  leading: const Icon(Icons.tab),
+                  leading: CircleAvatar(
+                    backgroundColor: i == cur
+                        ? _accent.withValues(alpha: 0.15)
+                        : const Color(0xFF232B36),
+                    child: Icon(Icons.tab,
+                        size: 20,
+                        color: i == cur ? _accent : Colors.white54),
+                  ),
                   title: Text(tabs[i].title, maxLines: 1),
                   subtitle: Text(tabs[i].url, maxLines: 1),
                   trailing: IconButton(
@@ -344,6 +581,7 @@ class _BrowserPageState extends State<BrowserPage> {
 
   @override
   Widget build(BuildContext context) {
+    final secure = tab.url.startsWith('https');
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
@@ -353,63 +591,80 @@ class _BrowserPageState extends State<BrowserPage> {
         }
       },
       child: Scaffold(
+        backgroundColor: const Color(0xFF0F1218),
         appBar: AppBar(
+          backgroundColor: const Color(0xFF0F1218),
+          surfaceTintColor: Colors.transparent,
           titleSpacing: 8,
-          title: TextField(
-            controller: urlCtl,
-            focusNode: urlFocus,
-            keyboardType: TextInputType.url,
-            textInputAction: TextInputAction.go,
-            decoration: InputDecoration(
-              hintText: 'Search or type URL',
-              filled: true,
-              isDense: true,
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(24),
-                  borderSide: BorderSide.none),
+          toolbarHeight: 60,
+          title: Container(
+            height: 42,
+            decoration: BoxDecoration(
+              color: const Color(0xFF1D232D),
+              borderRadius: BorderRadius.circular(21),
             ),
-            onTap: () => urlCtl.selection =
-                TextSelection(baseOffset: 0, extentOffset: urlCtl.text.length),
-            onSubmitted: (s) {
-              tab.controller?.loadUrl(
-                  urlRequest: URLRequest(url: WebUri(_normalize(s))));
-            },
+            child: TextField(
+              controller: urlCtl,
+              focusNode: urlFocus,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.go,
+              style: const TextStyle(fontSize: 14),
+              decoration: InputDecoration(
+                hintText: 'Search or type URL',
+                hintStyle: const TextStyle(color: Colors.white38, fontSize: 14),
+                prefixIcon: Icon(
+                  tab.url.isEmpty
+                      ? Icons.search
+                      : secure
+                          ? Icons.lock_outline
+                          : Icons.public,
+                  size: 18,
+                  color: secure ? Colors.lightGreenAccent : Colors.white38,
+                ),
+                prefixIconConstraints: const BoxConstraints(minWidth: 40),
+                filled: true,
+                fillColor: Colors.transparent,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(21),
+                    borderSide: BorderSide.none),
+              ),
+              onTap: () => urlCtl.selection =
+                  TextSelection(baseOffset: 0, extentOffset: urlCtl.text.length),
+              onSubmitted: (s) {
+                tab.controller?.loadUrl(
+                    urlRequest: URLRequest(url: WebUri(_normalize(s))));
+              },
+            ),
           ),
           actions: [
             IconButton(
-              tooltip: 'Videos on this page',
+              tooltip: adBlock ? 'Ad blocker on (tap to disable)' : 'Ad blocker off',
+              icon: Icon(
+                adBlock ? Icons.shield : Icons.shield_outlined,
+                color: adBlock ? Colors.lightGreenAccent : Colors.white38,
+              ),
+              onPressed: _toggleAdBlock,
+            ),
+            IconButton(
+              tooltip: 'Downloads',
               icon: Badge(
                 isLabelVisible: tab.videos.isNotEmpty,
                 label: Text('${tab.videos.length}'),
                 child: const Icon(Icons.download),
               ),
-              onPressed: _showVideos,
-            ),
-            PopupMenuButton<String>(
-              onSelected: (v) async {
-                if (v == 'ads') {
-                  setState(() => adBlock = !adBlock);
-                  for (final t in tabs) {
-                    await t.controller?.setSettings(
-                        settings: InAppWebViewSettings(
-                            contentBlockers: adBlock ? AdBlock.rules() : []));
-                    await t.controller?.reload();
-                  }
-                } else if (v == 'dl') {
-                  _openDownloads();
-                }
-              },
-              itemBuilder: (_) => [
-                CheckedPopupMenuItem(
-                    value: 'ads', checked: adBlock, child: const Text('Ad blocker')),
-                const PopupMenuItem(value: 'dl', child: Text('Downloads')),
-              ],
+              onPressed: _openDownloads,
             ),
           ],
           bottom: tab.progress > 0 && tab.progress < 1
               ? PreferredSize(
                   preferredSize: const Size.fromHeight(2),
-                  child: LinearProgressIndicator(value: tab.progress),
+                  child: LinearProgressIndicator(
+                    value: tab.progress,
+                    minHeight: 2,
+                    backgroundColor: Colors.transparent,
+                  ),
                 )
               : null,
         ),
@@ -428,6 +683,7 @@ class _BrowserPageState extends State<BrowserPage> {
                   mediaPlaybackRequiresUserGesture: false,
                   allowsInlineMediaPlayback: true,
                   supportZoom: true,
+                  supportMultipleWindows: true,
                   useShouldOverrideUrlLoading: false,
                   contentBlockers: adBlock ? AdBlock.rules() : [],
                 ),
@@ -478,7 +734,9 @@ class _BrowserPageState extends State<BrowserPage> {
                   if (t == tab && mounted) setState(() => urlCtl.text = t.url);
                 },
                 onCreateWindow: (c, action) async {
-                  if (adBlock && action.hasGesture == false) return false;
+                  // Always block popups that are not the direct result of a
+                  // user gesture; user-clicked links open in a new tab.
+                  if (action.hasGesture != true) return false;
                   setState(() {
                     tabs.add(BrowserTab(action.request.url.toString()));
                     cur = tabs.length - 1;
@@ -492,34 +750,43 @@ class _BrowserPageState extends State<BrowserPage> {
             ? null
             : FloatingActionButton.extended(
                 onPressed: _showVideos,
+                backgroundColor: const Color(0xFF2A3444),
+                foregroundColor: _accent,
                 icon: const Icon(Icons.download),
-                label: Text('${tab.videos.length}'),
+                label: Text('${tab.videos.length} video${tab.videos.length == 1 ? '' : 's'}'),
               ),
         bottomNavigationBar: BottomAppBar(
           height: 56,
+          color: const Color(0xFF14181F),
           padding: EdgeInsets.zero,
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
               IconButton(
+                  tooltip: 'Back',
                   icon: const Icon(Icons.arrow_back),
                   onPressed: () => tab.controller?.goBack()),
               IconButton(
+                  tooltip: 'Forward',
                   icon: const Icon(Icons.arrow_forward),
                   onPressed: () => tab.controller?.goForward()),
               IconButton(
+                  tooltip: 'Reload',
                   icon: const Icon(Icons.refresh),
                   onPressed: () => tab.controller?.reload()),
               IconButton(
-                  icon: const Icon(Icons.home),
+                  tooltip: 'Home',
+                  icon: const Icon(Icons.home_outlined),
                   onPressed: () => tab.controller?.loadUrl(
                       urlRequest: URLRequest(url: WebUri(home)))),
               IconButton(
+                  tooltip: 'Tabs',
                   icon: Badge(
                       label: Text('${tabs.length}'),
                       child: const Icon(Icons.tab)),
                   onPressed: _showTabs),
               IconButton(
+                  tooltip: 'Downloads',
                   icon: const Icon(Icons.folder_open),
                   onPressed: _openDownloads),
             ],
