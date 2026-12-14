@@ -3,7 +3,7 @@
     "short_name": "SwiftBrowse",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#1B2138",
+    "background_color": "#151C22",
     "theme_color": "#0F1218",
     "description": "Personal browser with fast video downloads.",
     "orientation": "portrait-primary",
