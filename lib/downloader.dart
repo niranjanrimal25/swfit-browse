@@ -62,8 +62,11 @@ class DownloadManager extends ChangeNotifier {
   }
 
   String _clean(String s) {
-    final r = s.replaceAll(RegExp(r'[^\w\-. ]+'), '_').trim();
-    return r.isEmpty ? 'video' : (r.length > 60 ? r.substring(0, 60) : r);
+    final r = s
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return r.isEmpty ? 'video' : (r.length > 80 ? r.substring(0, 80).trim() : r);
   }
 
   Future<Directory> _saveDir() async {
@@ -354,4 +357,112 @@ class DownloadManager extends ChangeNotifier {
       c.close(force: true);
     }
   }
+
+  // ---------- Probing (size / duration) ----------
+  static Future<VideoInfo> probe(String url, Map<String, String> headers,
+      {bool hls = false}) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    c.autoUncompress = false;
+    try {
+      final uri = Uri.parse(url);
+      Future<HttpClientResponse> get(Uri u, {String? range}) async {
+        final req = await c.getUrl(u);
+        headers.forEach((k, v) => req.headers.set(k, v));
+        req.headers.set('Accept-Encoding', 'identity');
+        if (range != null) req.headers.set('Range', range);
+        final r = await req.close();
+        return r;
+      }
+
+      if (hls || uri.path.toLowerCase().endsWith('.m3u8')) {
+        Future<String> text(Uri u) async {
+          final r = await get(u);
+          if (r.statusCode >= 400) {
+            await r.drain();
+            throw HttpException('HTTP ${r.statusCode}');
+          }
+          final b = BytesBuilder();
+          await for (final x in r) {
+            b.add(x);
+          }
+          return String.fromCharCodes(b.takeBytes());
+        }
+
+        var pl = uri;
+        var body = await text(pl);
+        int bw = 0;
+        String? res;
+        if (body.contains('#EXT-X-STREAM-INF')) {
+          final lines = body.split(RegExp(r'\r?\n'));
+          int best = -1;
+          String? bestUri;
+          for (var i = 0; i < lines.length; i++) {
+            if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+              final m = RegExp(r'BANDWIDTH=(\d+)').firstMatch(lines[i]);
+              final b = m != null ? int.parse(m.group(1)!) : 0;
+              if (b > best) {
+                for (var j = i + 1; j < lines.length; j++) {
+                  if (lines[j].trim().isNotEmpty &&
+                      !lines[j].startsWith('#')) {
+                    best = b;
+                    bestUri = lines[j].trim();
+                    res = RegExp(r'RESOLUTION=(\d+x\d+)')
+                        .firstMatch(lines[i])
+                        ?.group(1);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          bw = best < 0 ? 0 : best;
+          if (bestUri != null) {
+            pl = pl.resolve(bestUri);
+            body = await text(pl);
+          }
+        }
+        double dur = 0;
+        for (final m in RegExp(r'#EXTINF:([\d.]+)').allMatches(body)) {
+          dur += double.tryParse(m.group(1)!) ?? 0;
+        }
+        return VideoInfo(
+            duration: dur > 0 ? dur : null,
+            size: (dur > 0 && bw > 0) ? (dur * bw / 8).round() : null,
+            sizeIsEstimate: true,
+            resolution: res);
+      }
+
+      final r = await get(uri, range: 'bytes=0-0');
+      int? size;
+      if (r.statusCode == 206) {
+        final m = RegExp(r'/(\d+)$')
+            .firstMatch(r.headers.value('content-range') ?? '');
+        if (m != null) size = int.parse(m.group(1)!);
+      } else if (r.statusCode < 400 && r.contentLength > 0) {
+        size = r.contentLength;
+      }
+      final code = r.statusCode;
+      await r.drain();
+      if (code >= 400) throw HttpException('HTTP $code');
+      return VideoInfo(size: size);
+    } catch (e) {
+      return VideoInfo(error: e.toString());
+    } finally {
+      c.close(force: true);
+    }
+  }
+}
+
+class VideoInfo {
+  VideoInfo(
+      {this.size,
+      this.duration,
+      this.resolution,
+      this.sizeIsEstimate = false,
+      this.error});
+  final int? size;
+  final double? duration;
+  final String? resolution;
+  final bool sizeIsEstimate;
+  final String? error;
 }

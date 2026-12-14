@@ -11,6 +11,8 @@ class DetectedVideo {
   DetectedVideo(this.url, this.kind);
   final String url;
   final String kind; // MP4, WEBM, HLS, VIDEO ...
+  VideoInfo? info;
+  bool probing = false;
 }
 
 class BrowserTab {
@@ -19,6 +21,7 @@ class BrowserTab {
   String title = 'New tab';
   double progress = 0;
   final List<DetectedVideo> videos = [];
+  double? duration; // length of the video the page is playing (seconds)
   bool blob = false; // page uses a blob/MSE player we cannot grab directly
   final String initialUrl;
   BrowserTab(this.initialUrl);
@@ -73,14 +76,23 @@ class _BrowserPageState extends State<BrowserPage> {
     return 'https://www.google.com/search?q=${Uri.encodeQueryComponent(s)}';
   }
 
+  String? _ua;
+
   Future<Map<String, String>> _headers(BrowserTab t, String url) async {
     final h = <String, String>{};
     try {
-      final ua = await t.controller?.getSettings();
-      final agent = ua?.userAgent;
-      if (agent != null && agent.isNotEmpty) h['User-Agent'] = agent;
+      _ua ??= (await t.controller?.evaluateJavascript(source: 'navigator.userAgent'))
+          ?.toString();
     } catch (_) {}
-    if (t.url.isNotEmpty) h['Referer'] = t.url;
+    h['User-Agent'] = _ua ??
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+    if (t.url.startsWith('http')) {
+      h['Referer'] = t.url;
+      final u = Uri.parse(t.url);
+      h['Origin'] = '${u.scheme}://${u.host}';
+    }
+    h['Accept'] = '*/*';
+    h['Accept-Language'] = 'en-US,en;q=0.9';
     try {
       final cookies =
           await CookieManager.instance().getCookies(url: WebUri(url));
@@ -91,9 +103,43 @@ class _BrowserPageState extends State<BrowserPage> {
     return h;
   }
 
+  Future<String> _videoTitle(BrowserTab t) async {
+    String title = '';
+    try {
+      final r = await t.controller?.evaluateJavascript(source: r"""
+(function(){
+  var m = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
+  var v = (m && m.content) || '';
+  if (!v) { var h = document.querySelector('h1'); v = h ? h.innerText : ''; }
+  return v || document.title || '';
+})()""");
+      title = (r ?? '').toString();
+    } catch (_) {}
+    if (title.trim().isEmpty) title = t.title;
+    // strip site-name suffixes such as " - YouTube", "_哔哩哔哩_bilibili", " | Site"
+    title = title.replaceAll(RegExp(r'\s*[-_|–—]\s*(哔哩哔哩|bilibili|YouTube|Vimeo|Dailymotion|Facebook|Instagram|Twitter|TikTok)[^\n]*$', caseSensitive: false), '');
+    title = title.replaceAll(RegExp(r'_哔哩哔哩.*$'), '');
+    return title.trim().isEmpty ? 'video' : title.trim();
+  }
+
+  String _fmtSize(num b) {
+    if (b >= 1 << 30) return '${(b / (1 << 30)).toStringAsFixed(2)} GB';
+    if (b >= 1 << 20) return '${(b / (1 << 20)).toStringAsFixed(1)} MB';
+    return '${(b / 1024).toStringAsFixed(0)} KB';
+  }
+
+  String _fmtDur(double s) {
+    final d = Duration(seconds: s.round());
+    final h = d.inHours;
+    final m = d.inMinutes % 60;
+    final sec = d.inSeconds % 60;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(sec)}' : '$m:${two(sec)}';
+  }
+
   Future<void> _download(DetectedVideo v) async {
     final h = await _headers(tab, v.url);
-    final title = tab.title.isEmpty ? 'video' : tab.title;
+    final title = await _videoTitle(tab);
     DownloadManager.instance.add(v.url, h, title, hls: v.kind == 'HLS');
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -108,31 +154,74 @@ class _BrowserPageState extends State<BrowserPage> {
       context, MaterialPageRoute(builder: (_) => const DownloadsPage()));
 
   void _showVideos() {
+    final t = tab;
     showModalBottomSheet(
       context: context,
-      builder: (_) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            const ListTile(title: Text('Videos found on this page')),
-            if (tab.videos.isEmpty)
-              ListTile(
-                  title: Text(tab.blob
-                      ? 'This page uses a protected/segmented player (blob), which cannot be saved directly.'
-                      : 'Nothing detected yet. Press play on the video.')),
-            for (final v in tab.videos.reversed)
-              ListTile(
-                leading: const Icon(Icons.download),
-                title: Text(
-                    v.kind == 'HLS' ? 'Stream (best quality)' : '${v.kind} video'),
-                subtitle: Text(v.url, maxLines: 2, overflow: TextOverflow.ellipsis),
-                onTap: () {
-                  Navigator.pop(context);
-                  _download(v);
-                },
+      isScrollControlled: true,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setS) {
+          // kick off size probing for anything not yet probed
+          for (final v in t.videos) {
+            if (v.info == null && !v.probing) {
+              v.probing = true;
+              () async {
+                final h = await _headers(t, v.url);
+                v.info = await DownloadManager.probe(v.url, h,
+                    hls: v.kind == 'HLS');
+                if (ctx.mounted) setS(() {});
+              }();
+            }
+          }
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  ListTile(
+                    title: const Text('Videos found on this page'),
+                    subtitle: t.duration != null
+                        ? Text(
+                            'Playing video length: ${_fmtDur(t.duration!)}. Compare with the length/size below to pick the full video.')
+                        : null,
+                  ),
+                  if (t.videos.isEmpty)
+                    ListTile(
+                        title: Text(t.blob
+                            ? 'This page uses a protected/segmented player (blob), which cannot be saved directly.'
+                            : 'Nothing detected yet. Press play on the video.')),
+                  for (final v in t.videos.reversed)
+                    Builder(builder: (_) {
+                      final i = v.info;
+                      final parts = <String>[v.kind == 'HLS' ? 'Stream' : v.kind];
+                      if (i == null) {
+                        parts.add('checking size...');
+                      } else if (i.error != null) {
+                        parts.add('size unavailable');
+                      } else {
+                        if (i.resolution != null) parts.add(i.resolution!);
+                        if (i.duration != null) parts.add(_fmtDur(i.duration!));
+                        if (i.size != null) {
+                          parts.add('${i.sizeIsEstimate ? '~' : ''}${_fmtSize(i.size!)}');
+                        }
+                      }
+                      return ListTile(
+                        leading: const Icon(Icons.download),
+                        title: Text(parts.join('  •  ')),
+                        subtitle: Text(v.url,
+                            maxLines: 2, overflow: TextOverflow.ellipsis),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _download(v);
+                        },
+                      );
+                    }),
+                ],
               ),
-          ],
-        ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -180,7 +269,16 @@ class _BrowserPageState extends State<BrowserPage> {
       } else { send(s, 'video'); }
     });
   }
-  setInterval(scan, 1000);
+  var lastDur = 0;
+  function dur(){
+    var best = 0;
+    document.querySelectorAll('video').forEach(function(v){
+      if (isFinite(v.duration) && v.duration > best) best = v.duration;
+    });
+    if (best > 0 && Math.abs(best - lastDur) > 1) { lastDur = best;
+      window.flutter_inappwebview.callHandler('dur', best); }
+  }
+  setInterval(function(){ scan(); dur(); }, 1000);
 })();
 ''',
     injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -345,6 +443,14 @@ class _BrowserPageState extends State<BrowserPage> {
                         return null;
                       });
                   c.addJavaScriptHandler(
+                      handlerName: 'dur',
+                      callback: (args) {
+                        if (args.isNotEmpty) {
+                          t.duration = (args[0] as num).toDouble();
+                        }
+                        return null;
+                      });
+                  c.addJavaScriptHandler(
                       handlerName: 'blob',
                       callback: (args) {
                         if (!t.blob && mounted) setState(() => t.blob = true);
@@ -354,6 +460,7 @@ class _BrowserPageState extends State<BrowserPage> {
                 onLoadStart: (c, u) {
                   t.videos.clear();
                   t.blob = false;
+                  t.duration = null;
                   t.url = u?.toString() ?? '';
                   if (t == tab) setState(() => urlCtl.text = t.url);
                 },
